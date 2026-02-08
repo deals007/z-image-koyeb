@@ -1,75 +1,97 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ============================
+# Configuration
+# ============================
+
 COMFYUI_DIR="${COMFYUI_DIR:-/opt/ComfyUI}"
 PORT="${PORT:-8000}"
-MIN_BYTES=${MIN_BYTES:-50000000}   # minimum acceptable size in bytes (50MB)
 
-# List of files to ensure are present.
-# File names, their download URLs, and the target directory (relative to COMFYUI_DIR)
+# Minimum acceptable file size (50MB)
+MIN_BYTES="${MIN_BYTES:-50000000}"
+
+# ============================
+# Qwen Image Edit + ControlNet Union models
+# ============================
+
 FILE_NAMES=(
-  "qwen_3_4b.safetensors"
-  "z_image_turbo_bf16.safetensors"
-  "ae.safetensors"
-  "Z-Image-Turbo-Fun-Controlnet-Union.safetensors"
+  "qwen_image_edit_2509_fp8_e4m3fn.safetensors"
+  "qwen_image_vae.safetensors"
+  "qwen_2.5_vl_7b_fp8_scaled.safetensors"
+  "Qwen-Image-Edit-Lightning-4steps-V1.0.safetensors"
+  "Qwen-Image-InstantX-ControlNet-Union.safetensors"
 )
 
 FILE_URLS=(
-  "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors?download=true"
-  "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors?download=true"
-  "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors?download=true"
-  "https://huggingface.co/alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union/resolve/main/Z-Image-Turbo-Fun-Controlnet-Union.safetensors?download=true"
+  "https://huggingface.co/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors?download=true"
+  "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors?download=true"
+  "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors?download=true"
+  "https://huggingface.co/lightx2v/Qwen-Image-Lightning/resolve/main/Qwen-Image-Edit-Lightning-4steps-V1.0.safetensors?download=true"
+  "https://huggingface.co/Comfy-Org/Qwen-Image-InstantX-ControlNets/resolve/main/split_files/controlnet/Qwen-Image-InstantX-ControlNet-Union.safetensors?download=true"
 )
 
-# directories relative to ${COMFYUI_DIR}
 FILE_DIRS=(
-  "models/text_encoders"
   "models/diffusion_models"
   "models/vae"
-  "models/model_patches"
+  "models/text_encoders"
+  "models/loras"
+  "models/controlnet"
 )
 
-if [ "${#FILE_NAMES[@]}" -ne "${#FILE_URLS[@]}" ] || [ "${#FILE_NAMES[@]}" -ne "${#FILE_DIRS[@]}" ]; then
-  echo "Internal error: file arrays length mismatch"
+# ============================
+# Sanity check
+# ============================
+
+if [ "${#FILE_NAMES[@]}" -ne "${#FILE_URLS[@]}" ] || \
+   [ "${#FILE_NAMES[@]}" -ne "${#FILE_DIRS[@]}" ]; then
+  echo "ERROR: model array length mismatch"
   exit 2
 fi
 
 mkdir -p "${COMFYUI_DIR}"
 
-# prepare Authorization header if HF_TOKEN is set
+# ============================
+# Hugging Face auth (optional)
+# ============================
+
 AUTH_HEADER=()
 if [ -n "${HF_TOKEN:-}" ]; then
   AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}")
-  echo "HF_TOKEN detected: using Authorization header when downloading from Hugging Face."
+  echo "HF_TOKEN detected — authenticated downloads enabled"
 fi
+
+# ============================
+# Download helper
+# ============================
 
 download_file() {
   local url="$1"
   local out_path="$2"
   local tmp="${out_path}.partial"
 
-  # create parent folder
   mkdir -p "$(dirname "${out_path}")"
 
-  # If file exists and looks large enough, skip
+  # Skip if file already exists and is large enough
   if [ -f "${out_path}" ]; then
     local existing_bytes
     existing_bytes=$(stat -c%s "${out_path}" 2>/dev/null || echo 0)
     if [ "${existing_bytes}" -ge "${MIN_BYTES}" ]; then
-      echo "Found existing ${out_path} (${existing_bytes} bytes) — skipping download."
+      echo "✔ ${out_path} already exists (${existing_bytes} bytes)"
       return 0
     else
-      echo "Existing file ${out_path} too small (${existing_bytes} bytes). Removing and re-downloading."
+      echo "⚠ ${out_path} too small — re-downloading"
       rm -f "${out_path}"
     fi
   fi
 
-  echo "Downloading ${url} -> ${out_path}"
-  echo "Remote headers (top 40 lines):"
-  curl -sSLI "${AUTH_HEADER[@]}" "${url}" | head -n 40 || true
+  echo "⬇ Downloading:"
+  echo "   ${url}"
 
   curl -fL \
-    --retry 10 --retry-delay 5 --connect-timeout 30 \
+    --retry 10 \
+    --retry-delay 5 \
+    --connect-timeout 30 \
     -H "User-Agent: Mozilla/5.0" \
     -H "Accept: application/octet-stream" \
     "${AUTH_HEADER[@]}" \
@@ -78,42 +100,43 @@ download_file() {
 
   local bytes
   bytes=$(stat -c%s "${tmp}" 2>/dev/null || echo 0)
-  echo "Downloaded ${bytes} bytes for ${tmp}"
 
   if [ "${bytes}" -lt "${MIN_BYTES}" ]; then
-    echo "ERROR: downloaded file is too small (< ${MIN_BYTES} bytes). This likely indicates an error page, 403/429, or truncated download."
-    echo "First 300 bytes of the response for debugging:"
+    echo "ERROR: download too small (${bytes} bytes)"
+    echo "Likely 403 / 429 / HTML error page"
     head -c 300 "${tmp}" || true
     rm -f "${tmp}"
     return 1
   fi
 
   mv "${tmp}" "${out_path}"
-  echo "Saved: ${out_path}"
-  return 0
+  echo "✔ Saved ${out_path} (${bytes} bytes)"
 }
 
-# iterate and download files
+# ============================
+# Download all models
+# ============================
+
 for i in "${!FILE_NAMES[@]}"; do
   fname="${FILE_NAMES[$i]}"
   furl="${FILE_URLS[$i]}"
-  fdir_rel="${FILE_DIRS[$i]}"
-  outdir="${COMFYUI_DIR}/${fdir_rel}"
-  outpath="${outdir}/${fname}"
+  fdir="${FILE_DIRS[$i]}"
 
-  echo "---"
-  echo "Preparing ${fname} in ${outdir}"
+  echo "----------------------------------------"
+  echo "Preparing ${fname}"
 
-  mkdir -p "${outdir}"
-  if ! download_file "${furl}" "${outpath}"; then
-    echo "Download failed for ${fname}. Exiting."
+  if ! download_file "${furl}" "${COMFYUI_DIR}/${fdir}/${fname}"; then
+    echo "ERROR: failed to download ${fname}"
     exit 3
   fi
 done
 
+# ============================
+# Start ComfyUI
+# ============================
+
 cd "${COMFYUI_DIR}"
 
-# Start ComfyUI
 exec python3 main.py \
   --listen 0.0.0.0 \
   --port "${PORT}" \
